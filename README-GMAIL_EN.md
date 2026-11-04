@@ -1,4 +1,4 @@
-# Guide: Sending Email via Gmail API (Google Workspace OAuth2)
+# Sending email via Gmail API (Google Workspace OAuth2)
 
 *[Leggi in italiano](README-GMAIL.md)*
 
@@ -9,15 +9,15 @@ ConNet Suite can send email in two ways:
 | **Classic SMTP** (default) | Any mail server (Mailcow, Aruba, etc.) |
 | **Gmail API via OAuth2** | Gmail / Google Workspace account |
 
-This guide covers the Gmail API mode.
+This page describes the Gmail API mode.
 
 ---
 
 ## Why Gmail API instead of SMTP?
 
-On Workspace, Google has removed the option to authenticate over SMTP with the account password. What's left are two routes: **App Passwords** (available only on personal Gmail, not on Workspace) and the **Gmail API via OAuth2**, the subject of this document.
+On Workspace, Google no longer allows SMTP authentication with the account password. The alternatives are App Passwords, available only on personal Gmail and not on Workspace, and the Gmail API via OAuth2.
 
-The advantage of the API is that the token renews itself silently in the background: it does not expire after 90 days the way App Passwords do.
+With the API the token renews itself in the background and does not expire after 90 days like App Passwords.
 
 ---
 
@@ -43,7 +43,7 @@ On the server
 
 ---
 
-## Step 1 - Google Cloud Console: create the project
+## Step 1: create the project in Google Cloud Console
 
 1. Go to [https://console.cloud.google.com](https://console.cloud.google.com)
 2. Click the project selector at the top left → **New project**
@@ -52,7 +52,7 @@ On the server
 
 ---
 
-## Step 2 - Enable the Gmail API
+## Step 2: Enable the Gmail API
 
 1. Left menu: **APIs & Services → Library**
 2. Search for `Gmail API`
@@ -60,10 +60,10 @@ On the server
 
 ---
 
-## Step 3 - Configure the OAuth consent screen
+## Step 3: Configure the OAuth consent screen
 
 1. Menu: **APIs & Services → OAuth consent screen**
-2. User type: **Internal** *(if you have Google Workspace - no verification required)*  
+2. User type: **Internal** *(if you have Google Workspace; no verification required)*  
    Or **External** if you use free Gmail *(in this case add your account as a test user)*
 3. Fill in the required fields:
    - App name: `ConNet Suite`
@@ -73,22 +73,22 @@ On the server
 
 ---
 
-## Step 4 - Create the OAuth credentials
+## Step 4: Create the OAuth credentials
 
 1. Menu: **APIs & Services → Credentials**
 2. Click **+ Create credentials → OAuth client ID**
 3. Application type: **Desktop app**
 4. Name: `ConNet Server`
 5. Click **Create**
-6. Click **Download JSON** - save the file as `credentials.json`
+6. Click **Download JSON** and save the file as `credentials.json`
 
-> ⚠️ The name matters: the code expects exactly `credentials.json`, so don't rename it.
+> **Warning:** the code expects exactly `credentials.json`, do not rename the file.
 
 ---
 
-## Step 5 - Generate token.json on your local PC
+## Step 5: Generate token.json on your local PC
 
-This step must be done **on your computer**, not on the server, because it opens a browser.
+This step must be done on your computer and not on the server, because it opens a browser.
 
 ### Local PC prerequisites
 
@@ -125,21 +125,21 @@ print(f"   Refresh token presente: {'✓' if creds.refresh_token else '✗'}")
 python genera_token.py
 ```
 
-The browser will open automatically. **Sign in with the Google account that will send the emails** (e.g. `noreply@tuodominio.it`). Authorize the application.
+The browser opens: sign in with the Google account that will send the emails (e.g. `noreply@tuodominio.it`) and authorize the application.
 
-At the end you will find `token.json` in the same folder.
+When it finishes, `token.json` is in the same folder.
 
-> 💡 If the browser does not open automatically, copy the URL shown in the console and paste it manually.
+> If the browser does not open on its own, copy the URL shown in the console and paste it manually.
 
 ---
 
-## Step 6 - Upload the files to the server
+## Step 6: Upload the files to the server
 
-Place both files in the `credentials/` folder **inside `connet-portal/`**, which is the directory mounted as `/app` in the Docker container:
+Put both files in the `credentials/` folder inside `connet-suite/`, the directory mounted as `/app` in the Docker container:
 
 ```
 /percorso/portale/
-├── connet-portal/
+├── connet-suite/
 │   ├── credentials/           ← THIS FOLDER
 │   │   ├── credentials.json   ← downloaded in Step 4
 │   │   └── token.json         ← generated in Step 5
@@ -150,20 +150,20 @@ Place both files in the `credentials/` folder **inside `connet-portal/`**, which
 **Via SCP from your PC:**
 
 ```bash
-scp credentials.json token.json utente@tuo-server:/percorso/portale/connet-portal/credentials/
+scp credentials.json token.json utente@tuo-server:/percorso/portale/connet-suite/credentials/
 ```
 
 **Recommended permissions** (only the web process should read these files):
 
 ```bash
-chmod 600 /percorso/portale/connet-portal/credentials/credentials.json
-chmod 600 /percorso/portale/connet-portal/credentials/token.json
-chown www-data:www-data /percorso/portale/connet-portal/credentials/
+chmod 600 /percorso/portale/connet-suite/credentials/credentials.json
+chmod 600 /percorso/portale/connet-suite/credentials/token.json
+chown www-data:www-data /percorso/portale/connet-suite/credentials/
 ```
 
 ---
 
-## Step 7 - Enable Gmail API in the admin panel
+## Step 7: Enable Gmail API in the admin panel
 
 1. Go to `/admin/settings` (General Settings)
 2. Find the **Email (SMTP)** section
@@ -171,11 +171,11 @@ chown www-data:www-data /percorso/portale/connet-portal/credentials/
 4. Verify that `MAIL_SENDER_NAME` and `MAIL_DEFAULT_SENDER` have the correct values
 5. Click **Save All**
 
-> ℹ️ You can also set `MAIL_USE_GMAIL_API=True` directly in `.env` - the value in `.env` is used as a fallback if not present in the DB.
+> `MAIL_USE_GMAIL_API=True` can also be set directly in `.env`: the `.env` value is the fallback when the DB has none.
 
 ---
 
-## Step 8 - Configure the "Send as" alias in Gmail *(if needed)*
+## Step 8: Configure the "Send as" alias in Gmail *(if needed)*
 
 If `MAIL_DEFAULT_SENDER` is different from the account you authenticated with  
 (e.g. authenticated with `tech@tuodominio.it` but you want to send from `noreply@tuodominio.it`):
@@ -186,27 +186,25 @@ If `MAIL_DEFAULT_SENDER` is different from the account you authenticated with
 
 ---
 
-## Step 9 - Test sending email
+## Step 9: Test sending email
 
-Use the admin panel to send a test email (Communications → Send Email) or test directly from the log:
+Send a test email from the admin panel (Communications → Send Email) and check the log:
 
 ```bash
 tail -f /percorso/portale/logs/email_debug_$(date +%Y-%m-%d).log
 ```
 
-Look for the lines `STATUS: SUCCESS SENT`: if the reported `MODE` is `GMAIL_API`, everything is working.
+Look for the lines `STATUS: SUCCESS SENT`: if the reported `MODE` is `GMAIL_API`, sending works.
 
 ---
 
 ## Automatic token renewal
 
-The `token.json` file holds a **refresh token** that doesn't expire on its own: it stays valid until you revoke access from Google. ConNet uses it to renew the access token automatically on every send, whenever needed (roughly every hour).
-
-**No need to regenerate it periodically.**
+The `token.json` file holds a refresh token that doesn't expire on its own: it stays valid until you revoke access from Google, so it does not need periodic regeneration. ConNet uses it to renew the access token automatically on every send, whenever needed (roughly every hour).
 
 ### When to regenerate the token?
 
-Only if you manually revoke access from [https://myaccount.google.com/permissions](https://myaccount.google.com/permissions), delete the Google Cloud project, or change the Google account in use. In these cases, repeat from **Step 5**.
+Only if you manually revoke access from [https://myaccount.google.com/permissions](https://myaccount.google.com/permissions), delete the Google Cloud project, or change the Google account in use. In these cases, start again from Step 5.
 
 ---
 
@@ -214,7 +212,7 @@ Only if you manually revoke access from [https://myaccount.google.com/permission
 
 | Error | Cause | Solution |
 |--------|-------|-----------|
-| `credentials.json not found` | Missing file or wrong path | Verify it is in `connet-portal/credentials/` |
+| `credentials.json not found` | Missing file or wrong path | Verify it is in `connet-suite/credentials/` |
 | `Token has been expired or revoked` | Token manually revoked | Repeat Step 5 and upload `token.json` again |
 | `insufficientPermissions` | Missing Gmail API scope | Regenerate credentials with the `gmail.send` scope |
 | `The service gmail has not been enabled` | API not enabled in the Cloud project | Go to Step 2 and enable the Gmail API |
@@ -224,7 +222,7 @@ Only if you manually revoke access from [https://myaccount.google.com/permission
 
 ## Required Python dependencies
 
-Already present in `requirements.txt`:
+`google-api-python-client` and `google-auth-oauthlib` are in `requirements.txt`; `google-auth-httplib2` is installed as a transitive dependency of `google-api-python-client`:
 
 ```
 google-api-python-client

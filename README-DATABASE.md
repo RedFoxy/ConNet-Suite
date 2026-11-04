@@ -1,8 +1,18 @@
-# Struttura del Database - ConNet Suite
+# Struttura del database (ConNet Suite)
 
 *[Read in English](README-DATABASE_EN.md)*
 
-Il database è gestito da **Flask-SQLAlchemy** con **Alembic** per le migrazioni. Il DBMS di riferimento è **MySQL/MariaDB** in produzione. Per applicare le migrazioni usare sempre `python upgrade-db.py` (mai `flask db upgrade` direttamente).
+Il database usa Flask-SQLAlchemy, con Alembic per le migrazioni. In produzione il DBMS è MySQL/MariaDB. Le migrazioni si applicano sempre con `python upgrade-db.py`, mai con `flask db upgrade` diretto.
+
+### Convenzione fuso orario per i campi datetime
+
+Ogni `datetime` naive (senza `tzinfo`) salvato nel DB è in UTC. In visualizzazione il filtro Jinja `datetime_format` (`app/__init__.py`) lo converte nel fuso di destinazione (default `Europe/Rome`, sovrascrivibile da `AppSetting APP_TIMEZONE` e dalla preferenza utente). **Attenzione**: il filtro `date_format` (stesso file, per i campi solo-data) non applica questa conversione e formatta il valore naive così com'è. Per i campi in cui il fuso conta (es. `Event.start_date`/`end_date`, che includono un orario reale) bisogna convertire esplicitamente prima di passare per `date_format`, oppure usare il nuovo filtro `to_local_dt`, che converte senza formattare ed è utile anche per i confronti `.date()`/`.year`/`.month` nei template prima di scegliere il formato.
+
+Di conseguenza, ogni punto di scrittura che riceve un orario da un `<input type="datetime-local">` di un form staff (il browser lo mostra e lo restituisce come orario locale, senza fuso) deve convertirlo in naive-UTC prima di assegnarlo al campo del modello, con `app/utils/timezone.py::local_naive_to_utc_naive`. La conversione inversa (`utc_naive_to_local_naive`, esposta anche come filtro Jinja `datetime_local_input`) serve a precompilare lo stesso tipo di input quando si riapre un form di modifica, o a convertire un valore prima di formattarlo in Python puro (fuori da Jinja), es. testo/oggetto PEC.
+
+Fino a v1.20.7 alcuni punti di scrittura (creazione/modifica evento, programma evento, assemblee soci) salvavano l'orario locale senza conversione. La v1.20.8 ha corretto il codice e, con una migrazione dati una tantum (`migrations/versions/0933cf48108a_*.py`), ha convertito le righe storiche di `events`/`event_schedule_entries`/`assemblies` da naive-locale a naive-UTC. La stessa versione ha corretto i punti di lettura che aggiravano `datetime_format`/`date_format` con `.strftime()` diretto sugli stessi campi (biglietti PDF, pagine pubbliche evento, testo di convocazione/oggetto PEC assemblea, bot Telegram, `llms.txt`, selettori evento negli strumenti broadcast admin). Un giro successivo (Parte 4, sempre v1.20.8) ha sistemato le occorrenze residue di `| date_format` diretto su `Event.start_date`/`end_date` (email conferma biglietto, lista biglietti, dettaglio ordine, cessione ricevuta), la precompilazione degli input di check-in/check-out nella creazione manuale di una camera evento, la logica di validità tessera nella cessione biglietto (`ticket_transfer_service.py`, non solo visualizzazione) e il markup JSON-LD schema.org/Event (nuovo helper `utc_naive_to_aware_local`, ISO 8601 con offset esplicito). Dettagli in `CHANGELOG.md`.
+
+**Regressione v1.20.9, completata in v1.20.11.** Il fix v1.20.9, che ha reso naive-UTC `Event.start_date`/`end_date`/`schedule_visible_from`, ha introdotto una regressione: diversi punti calcolavano "adesso" con `SettingsService.get_system_now().replace(tzinfo=None)` (ora locale) e lo confrontavano direttamente con questi campi, ormai in UTC, sbagliando di 1-2 ore (CET/CEST) nel decidere quali eventi sono "in corso" o "passati". La v1.20.11 usa `datetime.utcnow()` in tutti i punti che confrontano `Event.start_date`/`end_date`/`publication_date` (homepage, lista eventi, storico eventi, `/tickets/`, context processor globale "ordine biglietto attuale", elenco eventi attivi in finance admin, preselezione evento POS in `order_service.get_events_for_date`). I confronti davvero locali nello stesso scope (es. anno corrente per il menu a tendina, validità tessera) restano invariati. La stessa versione ha completato la conversione di fuso, rimasta esplicitamente fuori scope in v1.20.8/0933cf48108a, per `EventTicket.available_from`/`available_to` ed `Event.badge_lock_date`: scrittura convertita con `local_naive_to_utc_naive` (`app/blueprints/admin/events.py`), lettura/precompilazione form con `to_local_dt` e migrazione dati storica `migrations/versions/f9d5502997c8_*.py` (stesso pattern DST-aware pytz di `0933cf48108a`).
 
 ---
 
@@ -28,6 +38,7 @@ users ────────────────────────�
         └── receipts (1:1)                          │  │
         └── linked_order (self-ref FK)              │  │
         └── cascade_parent (self-ref FK)             │  │
+        └── ticket_ownership_transfers (1:N)          │  │
 carts ──────────────────────────────────── users   │  │
   └── cart_items (1:N)                              │  │
 events ──────────────────────────────────────────  │  │
@@ -35,9 +46,6 @@ events ────────────────────────�
   └── event_tickets ─────────────────── orders ────┘  │
         └── event_tickets_translations (1:N)            │
         └── ticket_included_gadgets ─────── gadgets      │
-  └── event_gadgets (catalogo legacy per-evento)         │
-        └── event_gadgets_translations (1:N)            │
-        └── event_gadget_variants (1:N)                 │
   └── event_options                                     │
         └── event_options_translations (1:N)            │
   └── event_room_availability ──── location_rooms       │
@@ -51,6 +59,9 @@ events ────────────────────────�
         └── room_date_change_requests (1:N)               │
         └── room_type_change_requests (1:N)               │
         └── room_payments (1:N)                           │
+  └── room_hotel_transfers (1:N)                          │
+  └── event_link_buttons (1:N)                            │
+        └── event_link_button_translations (1:N)          │
   └── event_staff_groups (1:N)                            │
         └── event_staff_group_translations (1:N)          │
         └── event_staff_members (1:N)                     │
@@ -68,6 +79,7 @@ locations                                               │
   └── location_room_pools                                │
 gadgets (catalogo globale, slegato dagli eventi)          │
   └── gadget_translations (1:N)                           │
+  └── gadget_images (1:N)                                  │
   └── gadget_variants (1:N)                                │
   └── event_shop_gadgets (M:N con events)                  │
   └── ticket_included_gadgets (M:N con event_tickets)       │
@@ -96,6 +108,11 @@ page_faqs                                                     │
   └── page_faq_translations (1:N)                              │
 notifications ──────────────────────────────────── users, orders
 bot_menu_nodes (albero self-referenziale, bot Telegram)
+infopoint_live_photos ── events, users (foto Live, prova dell'invio)
+  └── infopoint_live_mod_messages (1:N, messaggi Telegram dei moderatori)
+infopoint_live_settings (1:1 con events) / infopoint_live_acceptances ── users, events
+infopoint_devices ── infopoint_displays, users (dispositivi abbinati alle TV)
+infopoint_pairing_requests ── infopoint_displays, infopoint_devices (richieste di abbinamento)
 runts_fiscal_years                                             │
   └── runts_fiscal_year_supplements (1:1)                       │
   └── runts_expenses (1:N)                                       │
@@ -155,7 +172,7 @@ Insiemi di permessi assegnabili agli utenti.
 | `user_id` | FK → `users.id` |
 | `role_id` | FK → `roles.id` |
 
-> **Nota:** il permesso `admin.all` è un bypass globale - chi lo possiede supera qualsiasi controllo `has_permission()`.
+> **Nota:** il permesso `admin.all` è un bypass globale: chi lo possiede supera qualsiasi controllo `has_permission()`.
 
 ---
 
@@ -175,6 +192,9 @@ Credenziali di accesso e dati tecnici di autenticazione.
 | `telegram_invite_sent` | `Boolean` | Cron: invito già inviato |
 | `onboarding_reminder_count` | `Integer` | Cron: numero reminder onboarding inviati |
 | `totp_secret` | `String(32)` | Segreto 2FA (TOTP) |
+| `account_disabled` | `Boolean` | Account disattivato dallo staff (accesso bloccato) |
+| `account_disabled_reason` | `Text` nullable | Motivazione facoltativa dell'ultima disattivazione (scheda Azioni del dettaglio utente); azzerata alla riattivazione. Migrazione `b8d4f2a6c1e3` (v1.83.0) |
+| `account_disabled_at` | `DateTime` nullable | Data dell'ultima disattivazione; azzerata alla riattivazione |
 | `security_stamp` | `String(36)` | UUID rigenerato ad ogni cambio password/email - invalida sessioni vecchie |
 | `last_login` | `DateTime` | |
 | `created_at` | `DateTime` | |
@@ -182,9 +202,15 @@ Credenziali di accesso e dati tecnici di autenticazione.
 | `refund_iban_holder` | `String(120)` nullable | Titolare del conto, se diverso dal socio |
 | `refund_method` | `String(10)` nullable | `iban` / `paypal` - preferenza di rimborso salvata dall'utente |
 | `refund_paypal_email` | `String(120)` nullable | Email PayPal preferita per rimborsi in uscita |
+| `live_photo_blocked` | `Boolean` | Invio di foto Live agli infopoint bloccato (tutti gli eventi). Migrazione `b4e8f2a6d1c3` (v1.128.0) |
+| `live_photo_blocked_reason` | `Text` nullable | Motivo facoltativo del blocco (mai mostrato all'utente); azzerato allo sblocco |
+| `live_photo_blocked_at` | `DateTime` nullable | Data del blocco |
+| `live_photo_blocked_by_id` | FK → `users.id` nullable, `ON DELETE SET NULL` | Moderatore che ha bloccato (`fk_users_live_photo_blocked_by`) |
 
 ### `user_profiles`
-Scheda anagrafica dell'associato. **Versionate**: ogni modifica che richiede approvazione crea una nuova riga; solo quella con `is_latest=True` è la corrente. Le versioni storiche restano per audit.
+Scheda anagrafica dell'associato, versionata: ogni modifica che richiede approvazione crea una nuova riga e solo quella con `is_latest=True` è la corrente. Le versioni storiche restano per audit.
+
+Una modifica inviata da un socio già ammesso crea una versione `pending` che diventa la corrente. Finché lo staff non decide vale lo stato dell'ultima versione già decisa (`approved`, `expelled`, `resigned`), la stessa che il rifiuto della modifica rimette corrente: `UserProfile.effective_status`, con `is_approved` (socio ammesso) e `is_public` (socio ammesso, `show_in_public_list` e `public_name`). Nelle query si usa `UserProfile.approved_clause()`. I controlli lato socio (pagamento, carrello, eventi riservati, assemblee, comunicazioni, profilo pubblico, bot, camere, Infopoint) usano queste regole, mai `status == 'approved'`. Il pannello admin continua a mostrare lo stato reale della versione corrente.
 
 | Colonna | Tipo | Note |
 |---------|------|------|
@@ -197,9 +223,9 @@ Scheda anagrafica dell'associato. **Versionate**: ogni modifica che richiede app
 | `admin_rejection_reason` | `Text` | Motivazione rifiuto |
 | `admin_decision_at` | `DateTime` | Data della decisione admin |
 | `updated_by_id` | FK → `users.id` | Staff che ha modificato il profilo |
-| `id_member` | `String(8)` index | **Pubblico** - 8 cifre numeriche, stampato su badge e QR. Non è una credenziale |
+| `id_member` | `String(8)` index | **Pubblico** - 8 cifre numeriche casuali, stampato su badge e QR. Non è una credenziale. Assegnato (con `card_token`, via `generate_identifiers()`, solo se mancanti) all'ammissione a socio in `admin/users.py` e alla creazione manuale da admin; nullo per i profili mai ammessi (dalla v1.125.0, prima già alla registrazione) |
 | `card_token` | `String(16)` index | **Segreto** - 16 caratteri alfanumerici, usato per autenticare operazioni sensibili |
-| `membership_paid` | `Date` | Data di versamento quota sociale |
+| `membership_paid` | `Date` | Valore derivato dalle quote a periodi (`membership_periods`): inizio della quota che copre oggi, altrimenti dell'ultima già iniziata; aggiornato solo da `sync_profile_membership` (v1.101.0) |
 | `first_name`, `last_name` | `String(64)` | |
 | `birth_date` | `Date` | |
 | `gender` | `String(20)` | |
@@ -218,6 +244,7 @@ Scheda anagrafica dell'associato. **Versionate**: ogni modifica che richiede app
 | `show_in_public_list` | `Boolean` | Visibile nella lista pubblica soci |
 | `receive_marketing` | `Boolean` | Consenso comunicazioni promozionali |
 | `public_name`, `public_bio`, `public_avatar`, `public_fursuit` | `String`/`Text` | Dati profilo pubblico |
+| `public_country`, `show_public_country` | `String(2)`/`Boolean` | Nazione del profilo pubblico (ISO 3166-1 alpha-2) e se mostrarla nel profilo pubblico e in "Chi partecipa" (v1.115.0, copiati da `clone_for_update`, azzerati dall'anonimizzazione GDPR) |
 
 ### `profile_participation_roles` *(tabella M:N)*
 | Colonna | Note |
@@ -226,7 +253,7 @@ Scheda anagrafica dell'associato. **Versionate**: ogni modifica che richiede app
 | `participation_role_id` | FK → `participation_roles.id` |
 
 ### `participation_roles`
-Ruoli di partecipazione all'evento (fursuiter, artista, venditore, ecc.). Distinti dai ruoli ACL - descrivono *come* l'utente partecipa, non cosa può fare nel sistema.
+Ruoli di partecipazione all'evento (fursuiter, artista, venditore, ecc.). Distinti dai ruoli ACL: descrivono come l'utente partecipa, mentre i ruoli ACL stabiliscono cosa può fare nel sistema.
 
 | Colonna | Tipo | Note |
 |---------|------|------|
@@ -292,7 +319,7 @@ Registro permanente delle richieste di anonimizzazione GDPR (diritto all'oblio) 
 | `guard_rail_snapshot` | `Text`, nullable | JSON con l'esito dei controlli al momento dell'esecuzione |
 | `archive_path` | `String(255)`, nullable | Solo filename (non path assoluto) dell'archivio privato con i dati esportati prima dell'anonimizzazione, fuori da `/static` |
 
-**Nota**: `user_id` non ha `ondelete='CASCADE'` né alcun cascade - la riga è pensata per restare anche se in futuro cambiasse la gestione dello `User` collegato. È **l'unico posto** dove sopravvivono username/email/member ID originali dopo un'anonimizzazione, visibile solo con `admin.all`.
+**Nota**: `user_id` non ha `ondelete='CASCADE'` né altri cascade, perché la riga deve restare anche se in futuro cambiasse la gestione dello `User` collegato. È l'unico punto in cui sopravvivono username/email/member ID originali dopo un'anonimizzazione, visibile solo con `admin.all`.
 
 ### `gdpr_erasure_attachments`
 Allegati a supporto di una richiesta di anonimizzazione (richiesta scritta dell'utente, delibera CDA).
@@ -354,6 +381,12 @@ Strutture dove si svolgono gli eventi.
 | `website`, `phone`, `email`, `booking_email` | `String` | |
 | `map_query` | `String(255)` | Query Google Maps (sovrascrive indirizzo se presente) |
 | `tourist_tax_per_person_per_night` | `Float` nullable | Imposta di soggiorno, usata nei calcoli/riepiloghi camere |
+| `page_active` | `Boolean` default False | Pagina pubblica della location attiva (v1.103.0, README-LOCATION.md) |
+| `slug` | `String(140)` unique | Slug della pagina pubblica, da `slugify(name)` con `-2`/`-3` per gli omonimi |
+
+Tabelle collegate (v1.103.0): `location_translations` (`location_id`, `lang`, `content`: testo di presentazione per lingua, unico per location+lingua), `location_page_sections` (`location_id`, `kind` `presentation`/`content_row`, `ref_id`, `display_order`), `home_content_rows.location_id` (NULL = riga della home). Tutte in cascata con la location.
+
+Pagine evento a blocchi (v1.104.0, README-PAGINE-EVENTO.md): `home_content_rows.scope` (`home`/`location`/`event_global`/`event`), `home_content_rows.event_id`, `home_content_rows.name` (nome interno); tabella `event_page_sections` (`page`, `event_id` NULL = layout globale, `kind`, `ref_id`, `display_order`, `is_visible`).
 
 ### `location_room_pools`
 Pool di plafond condiviso tra più tipologie di camera della stessa location (es. camere fisicamente intercambiabili gestite come un unico contingente).
@@ -409,7 +442,7 @@ Template visivo assegnabile ai badge (personale, fursuit, fursuit extra) di un e
 | Colonna | Tipo | Note |
 |---------|------|------|
 | `id` | PK | |
-| `cover_image` | `String(128)` | Nome file in `static/uploads/events/<id>/` |
+| `cover_image` | `String(128)` | Nome file in `static/uploads/events/<id>/` (`cover_<timestamp>_<nome>`; da v1.134.0 una copertina nuova passa da `save_product_image`: lato lungo max 1920 px, EXIF applicato e rimosso, variante `.webp`) |
 | `start_date`, `end_date` | `DateTime` | |
 | `publication_date` | `DateTime` | Data di visibilità pubblica |
 | `is_active` | `Boolean` | Abilita vendite |
@@ -451,9 +484,7 @@ Tipologie di biglietto per l'evento (General, VIP, Early Access, ecc.).
 |---------|------|------|
 | `id` | PK | |
 | `event_id` | FK → `events.id` | |
-| `variant_options` | `String(255)` | Varianti disponibili (es. `S,M,L,XL`) |
 | `max_quantity` | `Integer` | 0 = illimitato |
-| `quantity_sold` | `Integer` | Contatore vendite |
 | `low_availability_threshold` | `Integer` | |
 | `price` | `Float` | |
 | `available_from`, `available_to` | `DateTime` | Finestra di vendita |
@@ -463,36 +494,6 @@ Tipologie di biglietto per l'evento (General, VIP, Early Access, ecc.).
 
 ### `event_tickets_translations`
 *(unique su `ticket_id` + `lang`)*
-
-### `event_gadgets`
-Gadget legacy abbinati a un singolo evento (catalogo per-evento, precedente al catalogo globale `gadgets`). Restano in uso in parallelo al nuovo sistema.
-
-| Colonna | Tipo | Note |
-|---------|------|------|
-| `id` | PK | |
-| `event_id` | FK → `events.id` | |
-| `price` | `Float` | Prezzo base (override possibile per variante) |
-| `quantity` | `Integer` | Disponibilità totale |
-| `image` | `String(128)` | |
-| `is_active`, `is_visible` | `Boolean` | |
-| `display_order` | `Integer` | |
-
-### `event_gadget_variants`
-Varianti di un gadget legacy per-evento (taglia, colore, ecc.).
-
-| Colonna | Tipo | Note |
-|---------|------|------|
-| `id` | PK | |
-| `gadget_id` | FK → `event_gadgets.id` | |
-| `name` | `String(64)` | |
-| `price_override` | `Float` nullable | Se NULL usa il prezzo del gadget padre |
-| `quantity` | `Integer` | |
-| `image` | `String(128)` | |
-| `is_active` | `Boolean` | |
-| `display_order` | `Integer` | |
-
-### `event_gadgets_translations`
-*(unique su `gadget_id` + `lang`)*
 
 ### `event_options`
 Opzioni extra acquistabili (pacchetto foto, accesso lounge, ecc.).
@@ -509,7 +510,7 @@ Opzioni extra acquistabili (pacchetto foto, accesso lounge, ecc.).
 | `runts_line_id` | FK → `runts_model_d_lines.id` nullable | Classificazione lato entrata per la rendicontazione RUNTS (Modello D) |
 
 ### `event_options_translations`
-*(unique su `option_id` + `lang`)* - include anche `removal_warning` (testo di avviso se l'utente prova a rimuovere l'opzione).
+*(unique su `option_id` + `lang`)*; include anche `removal_warning` (testo di avviso se l'utente prova a rimuovere l'opzione).
 
 ### `event_room_availability`
 Disponibilità di ogni tipo di camera per ogni evento.
@@ -523,7 +524,7 @@ Disponibilità di ogni tipo di camera per ogni evento.
 | `quantity_booked` | `Integer` | Camere prenotate (include lock temporanei) |
 
 ### `event_room_pool_availability`
-Plafond condiviso per evento di un `location_room_pool` - `quantity_booked` è la somma delle prenotazioni di tutte le tipologie di camera che appartengono al pool.
+Plafond condiviso per evento di un `location_room_pool`: `quantity_booked` è la somma delle prenotazioni di tutte le tipologie di camera che appartengono al pool.
 
 | Colonna | Tipo | Note |
 |---------|------|------|
@@ -551,6 +552,33 @@ Badge fisico/digitale dell'associato per l'evento.
 | `template_id` | FK → `badge_templates.id` nullable | Template usato per generare il badge |
 | `is_printed` | `Boolean` | Segnalato come stampato dallo staff |
 | `created_at` | `DateTime` | |
+
+---
+
+## Pulsanti personalizzati evento
+
+### `event_link_buttons`
+Pulsanti aggiuntivi nell'header della pagina evento e delle sue sottopagine, dopo Chi partecipa / Camere / Programma (admin > evento > Generale). Migrazione `d9f2a4b6c8e1`.
+
+| Colonna | Tipo | Note |
+|---------|------|------|
+| `id` | PK | |
+| `event_id` | FK → `events.id` | `ON DELETE CASCADE` |
+| `position` | `Integer` | Ordine di visualizzazione |
+| `url` | `String(500)` | Validato con `safe_link_url` (percorso relativo, http(s), mailto, tel) |
+| `icon` | `String(60)` | Classe Bootstrap Icons `bi-…`, nullable |
+| `open_new_tab` | `Boolean` | `target="_blank" rel="noopener"` |
+| `is_active` | `Boolean` | I disattivati non sono mostrati |
+| `bg_color` / `border_color` / `text_color` / `icon_color` | `String(6)` | Hex senza `#`, nullable = stile standard; senza `border_color` il bordo prende `bg_color` (colonna `border_color`: migrazione `e1a3b5c7d9f2`) |
+
+### `event_link_button_translations`
+
+| Colonna | Tipo | Note |
+|---------|------|------|
+| `id` | PK | |
+| `button_id` | FK → `event_link_buttons.id` | `ON DELETE CASCADE` |
+| `lang` | `String(5)` | Unico con `button_id` |
+| `label` | `String(80)` | Testo del pulsante; fallback alla lingua `it` |
 
 ---
 
@@ -600,7 +628,7 @@ Membro di un gruppo staff, con eventuale titolo da leader.
 
 ## Tabelle catalogo gadget
 
-Catalogo globale di gadget, slegato dai singoli eventi (in aggiunta al più vecchio `event_gadgets` per-evento). `gadget_type` distingue `ticket_only` (solo bundle biglietto), `shop_only` (solo shop), `both`. `shop_visibility`/`ticket_availability` determinano se il gadget è disponibile per tutti gli eventi/biglietti o solo per alcuni tramite le tabelle di collegamento sotto.
+Catalogo globale di gadget, slegato dai singoli eventi (il vecchio sistema per-evento `event_gadgets*` è stato dismesso con la migrazione `b3d8f1a6c5e2`). `gadget_type` distingue `ticket_only` (solo bundle biglietto), `shop_only` (solo shop), `both`. `shop_visibility`/`ticket_availability` determinano se il gadget è disponibile per tutti gli eventi/biglietti o solo per alcuni tramite le tabelle di collegamento sotto.
 
 ### `gadgets`
 
@@ -611,11 +639,23 @@ Catalogo globale di gadget, slegato dai singoli eventi (in aggiunta al più vecc
 | `shop_visibility` | `String(20)` | `all_events` / `specific_events` |
 | `ticket_availability` | `String(20)` | `all_tickets` / `specific_tickets` |
 | `price` | `Float` | Prezzo base (override possibile per variante/evento) |
-| `image` | `String(128)` | |
+| `image` | `String(128)` | Copertina, sincronizzata con la prima foto di `gadget_images` |
+| `stock_quantity` | `Integer` nullable | Giacenza fisica dichiarata (NULL = non gestita, 0 = esaurito) |
+| `stock_paid_baseline` | `Integer` | Pezzi pagati già contati al momento dell'ultimo conteggio |
 | `is_active`, `is_visible` | `Boolean` | |
 | `add_to_all_tickets` | `Boolean` | Bundle automatico su tutti i biglietti |
 | `display_order` | `Integer` | |
 | `runts_line_id` | FK → `runts_model_d_lines.id` nullable | Classificazione lato entrata per la rendicontazione RUNTS |
+
+### `gadget_images`
+Galleria foto del gadget (max 12; la prima per `display_order` è la copertina).
+
+| Colonna | Tipo | Note |
+|---------|------|------|
+| `id` | PK | |
+| `gadget_id` | FK → `gadgets.id` (`ondelete='CASCADE'`), indicizzato | |
+| `image` | `String(128)` | File in `static/uploads/gadgets/<id>/` |
+| `display_order` | `Integer` | |
 
 ### `gadget_translations`
 *(unique su `gadget_id` + `lang`)*
@@ -638,10 +678,21 @@ Varianti del gadget globale (taglia, colore, ecc.).
 | `gadget_id` | FK → `gadgets.id` (`ondelete='CASCADE'`) | |
 | `name` | `String(64)` | |
 | `price_override` | `Float` nullable | Se NULL usa il prezzo del gadget padre |
-| `quantity` | `Integer` | |
+| `stock_quantity` | `Integer` nullable | Giacenza fisica dichiarata (NULL = non gestita, 0 = esaurito) |
+| `stock_paid_baseline` | `Integer` | Pezzi pagati già contati al momento dell'ultimo conteggio |
 | `image` | `String(128)` | |
 | `is_active` | `Boolean` | |
-| `display_order` | `Integer` | |
+| `display_order` | `Integer` | Ordine di visualizzazione, impostato trascinando le righe nel modale catalogo (v1.98.0) |
+
+### `gadget_variant_translations`
+Nome della variante nelle lingue alternative (v1.98.0); `gadget_variants.name` resta il nome nella lingua principale. Lettura: `GadgetVariant.name_in(lang)` / `localized_name` (lingua di sessione), con ripiego sul nome principale.
+
+| Colonna | Tipo | Note |
+|---------|------|------|
+| `id` | PK | |
+| `variant_id` | FK → `gadget_variants.id` (`ondelete='CASCADE'`), index | |
+| `lang` | `String(5)` | Unico con `variant_id` (`uq_gadget_variant_lang`) |
+| `name` | `String(64)` | |
 
 ### `event_shop_gadgets`
 Collegamento gadget globale ↔ evento specifico per la vendita nello shop di quell'evento.
@@ -651,7 +702,6 @@ Collegamento gadget globale ↔ evento specifico per la vendita nello shop di qu
 | `id` | PK | |
 | `event_id` | FK → `events.id` (`ondelete='CASCADE'`) | |
 | `gadget_id` | FK → `gadgets.id` (`ondelete='CASCADE'`) | |
-| `quantity_available` | `Integer` | |
 | `price_override` | `Float` nullable | Sovrascrive il prezzo del gadget per questo evento |
 | `is_active` | `Boolean` | |
 | `display_order` | `Integer` | |
@@ -695,6 +745,7 @@ Carrello temporaneo in fase di acquisto. Uno per utente per evento (applicativo:
 | `user_id` | FK → `users.id` | |
 | `event_id` | FK → `events.id` | |
 | `coupon_id` | FK → `coupons.id` nullable | Coupon applicato |
+| `checkout_token` | `String(36)` nullable, indice `ix_carts_checkout_token` | UUID casuale del contenuto attuale (v1.135.0). Generato alla creazione, rigenerato a ogni insert/update/delete di una riga `cart_items` (anche DELETE di massa) e a ogni cambio di coupon, da listener `before_flush`/`do_orm_execute` in `app/models/order.py`. Il form di pagamento lo invia; `process_payment`/`buy_room_confirm` rifiutano un token diverso da quello attuale |
 | `abandoned_reminder_sent` | `Boolean` | Cron: reminder carrello abbandonato già inviato |
 | `low_stock_warned` | `Boolean` | Cron: avviso "disponibilità in esaurimento" già inviato |
 | `sold_out_warned` | `Boolean` | Cron: avviso "disponibilità esaurita" già inviato |
@@ -732,6 +783,7 @@ Ordine finalizzato. Può formare una coppia padre/figlio nel flusso `MEMBERSHIP_
 | `event_id` | FK → `events.id` nullable | NULL per ordini solo-quota-associativa |
 | `linked_order_id` | FK → `orders.id` nullable | Auto-referenziale: collega ordine figlio (membership) al padre (evento), acquistati insieme nello stesso checkout |
 | `cascade_parent_id` | FK → `orders.id` nullable | Auto-referenziale: traccia "questo ordine è stato auto-cancellato perché è stato cancellato quest'altro" anche quando i due non condividevano un `order_path` (es. camera indipendente cancellata insieme a un biglietto). Mai popolato per backfill, solo per nuove auto-cancellazioni |
+| `source_cart_token` | `String(36)` nullable, indice UNIQUE `uq_orders_source_cart_token` | `carts.checkout_token` del carrello da cui è nato l'ordine (v1.135.0). Solo sul primo ordine creato dal carrello: l'ordine tessera (padre dell'ordine evento), l'ordine evento standard (padre della camera), l'ordine camera di `buy_room_confirm`, o l'ordine accessori `extra_badge_fee`, che resta il primo ordine creato anche quando diventa figlio di un conguaglio di cambio livello già esistente. Mai sui figli creati nello stesso checkout (evento sotto la tessera, camera); NULL per gli ordini precedenti e per quelli non nati da un carrello. Un secondo invio dello stesso carrello rimanda all'ordine esistente invece di crearne un altro |
 | `order_path` | `String(255)` index nullable | Vedi codice per dettagli |
 | `status` | `String(20)` | Vedi sotto |
 | `order_kind` | `String(20)` | `standard` di default; `room_stay`/`room_date_change`/`room_type_change` per ordini "partita di giro"/conguaglio camere che non rappresentano un biglietto/incasso dell'associazione e vanno sempre esclusi dai controlli "ha un biglietto pagato" e dai report economici; `ticket_tier_change` per il conguaglio di un upgrade di tier biglietto (vedi `order_modification_requests`), collegato al biglietto tramite `linked_order_id`, esso sì un incasso reale dell'associazione (ha una propria Receipt); `extra_badge_fee` per l'acquisto post-vendita di badge extra |
@@ -754,10 +806,12 @@ Ordine finalizzato. Può formare una coppia padre/figlio nel flusso `MEMBERSHIP_
 | `identity_verified_by_id` | FK → `users.id` nullable | Staff che ha verificato l'identità |
 | `admin_notes` | `Text` | Note interne staff |
 | `cancellation_reason` | `Text` | |
-| `room_locked_until` | `DateTime` nullable | Scadenza del lock temporaneo della camera |
+| `hold_until` | `DateTime` nullable | Scadenza della riserva di disponibilità (ex `room_locked_until`) |
+| `approved_at` | `DateTime` nullable | Data di approvazione staff (ordina la lista d'attesa) |
+| `waitlist_promoted_at` | `DateTime` nullable | Data di promozione dalla lista d'attesa |
 | `payment_reminder_count` | `Integer` | Cron: numero reminder pagamento inviati |
 | `room_reminder_count` | `Integer` | Cron: numero reminder camera inviati |
-| `gateway_session_created` | `Boolean` | Sessione Stripe/PayPal già aperta |
+| `transaction_code` | `String(255)` | ID transazione del pagamento (Stripe `payment_intent`, id ordine PayPal, `WIRE-OK-…`, `CREDIT-OFFSET`, …), scritto da `_finalize_successful_payment` per ogni `order_kind`, camere comprese; i figli pagati col padre hanno `<ID>-CHILD`. Da v1.82.0; storico copiato dalla ricevuta, NULL per camere e conguagli camera precedenti |
 | `created_at`, `updated_at` | `DateTime` | |
 
 **Valori di `status`:**
@@ -812,7 +866,7 @@ Richiesta di modifica post-acquisto su un biglietto già pagato: cambio tier (`c
 | `decided_by_id` | FK → `users.id` nullable | Popolato anche per `executed_by_staff=True` (azione diretta staff) |
 | `staff_note` | `Text` nullable | |
 
-Un **downgrade** (`change_type='downgrade'`) muta subito `order_item.ticket_id`/`description` (mai `order_item.unit_price`, valore fiscale storico) tramite `_apply_tier_change` e genera credito residuo (`CreditLedgerEntry`, `entry_type='ticket_downgrade'`) - **tranne** quando il tier di partenza era stato raggiunto da un upgrade PAGATO ancora attivo: in quel caso il conguaglio superato viene cancellato automaticamente al suo posto (`cancel_order_cascade`, invece di generare un credito separato) - evita il doppio accredito qualunque sia stata la composizione del pagamento originale (cassa, credito residuo preesistente, o un mix, fix 2026-08-30). La ricevuta viva dell'ordine biglietto non viene mai riemessa per un downgrade.
+Un downgrade (`change_type='downgrade'`) modifica subito `order_item.ticket_id`/`description` tramite `_apply_tier_change` (mai `order_item.unit_price`, valore fiscale storico) e genera credito residuo (`CreditLedgerEntry`, `entry_type='ticket_downgrade'`). Fa eccezione il caso in cui il tier di partenza era stato raggiunto con un upgrade pagato ancora attivo: allora il conguaglio superato viene cancellato automaticamente (`cancel_order_cascade`) invece di generare un credito separato, così non c'è doppio accredito qualunque sia stata la composizione del pagamento originale (cassa, credito residuo preesistente o un mix; fix 2026-08-30). La ricevuta viva dell'ordine biglietto non viene mai riemessa per un downgrade.
 
 ### `event_ticket_settings`
 Impostazioni evento (1:1 con `events`) che governano i flussi di modifica biglietto post-acquisto sopra descritti, gestite da `app/ticket_modification_service.py`. Stesso pattern 1:1 di `EventRoomSettings` lato camere (vedi `README-STANZE.md`).
@@ -831,7 +885,28 @@ Impostazioni evento (1:1 con `events`) che governano i flussi di modifica biglie
 | `gadget_reduction_requires_approval` | `Boolean` default `True` | |
 | `gadget_addon_warning_days` | `Integer` nullable | |
 | `post_purchase_modification_window_days` | `Integer` default `15` | Giorni dal pagamento (o dall'ultima modifica) oltre i quali downgrade/riduzione non sono più richiedibili - stessa soglia di default usata per l'analogo concetto camere (`EventRoomSettings.post_purchase_modification_window_days`) |
+| `ticket_transfer_enabled` | `Boolean` default `True` | Abilita la cessione del biglietto a un altro utente registrato per questo evento (spec 2026-09-17 - prima era una coppia di `AppSetting` globali, ora per-evento come il resto di questa tabella) |
+| `ticket_transfer_requires_approval` | `Boolean` default `True` | Se `True` la cessione, dopo la conferma del destinatario, entra in coda staff invece di eseguirsi subito |
+| `cancellation_window_days` | `Integer` default `15` | Giorni dal pagamento (data della ricevuta) entro cui l'utente può annullare un ordine pagato dell'evento (v1.73.0) |
+| `cancellation_deadline_days` | `Integer` nullable | Annullamento utente degli ordini pagati consentito fino a N giorni prima dell'inizio evento; `NULL` = fino all'inizio (v1.73.0) |
+| `low_availability_show_count` | `Boolean` default True | Avviso disponibilità bassa nella pagina evento: True = "Ultimi N biglietti!", False = "Ultimi biglietti!"; con un solo biglietto rimasto sempre "Ultimo biglietto!" (v1.96.0) |
 | `created_at`, `updated_at` | `DateTime` | |
+
+### `ticket_ownership_transfers`
+Richiesta di cessione di un ordine "biglietto puro" già pagato da un utente a un altro utente già registrato. Nessuno scambio di denaro passa dalla piattaforma. Stesso pattern di `room_ownership_transfers`, con l'aggiunta dello stato `expired` (scadenza automatica via cron Task 10) e `completed` al posto di `approved` come esito positivo finale. Vedi README-CESSIONE-BIGLIETTO.md per prerequisiti e flusso completo.
+
+| Colonna | Tipo | Note |
+|---------|------|------|
+| `id` | PK | |
+| `order_id` | FK → `orders.id` | L'ordine biglietto ceduto |
+| `from_user_id` | FK → `users.id` | Intestatario al momento della richiesta |
+| `to_user_id` | FK → `users.id` | Destinatario proposto |
+| `status` | `String(30)` default `pending_target_confirmation` | `pending_target_confirmation` → `pending_staff_approval` (solo se `ticket_transfer_requires_approval=True`) → `completed` / `rejected` / `rejected_by_staff` / `cancelled` / `expired` |
+| `target_confirmed_at` | `DateTime` nullable | Data di conferma del destinatario |
+| `staff_decision_by_user_id` | FK → `users.id` nullable | Staff che ha approvato/rifiutato - resta `NULL` quando la cessione si esegue in self-service senza coda staff |
+| `staff_decision_at` | `DateTime` nullable | |
+| `staff_decision_reason` | `Text` nullable | |
+| `created_at` | `DateTime` | |
 
 ### `order_rooms`
 Dettagli della prenotazione camera abbinata all'ordine (1:1 con `orders`). Usata per i booking mode `external_email`/`external_link`; per `internal` la gestione avanzata usa invece `event_rooms`.
@@ -908,6 +983,7 @@ Impostazioni di gestione camere per evento (invio struttura, soglie di modifica)
 | `last_batch_sent_at` | `DateTime` nullable | |
 | `modification_threshold_days` | `Integer` | Quando mancano meno di N giorni all'evento, tutto il pending viene inviato comunque (rete di sicurezza indipendente da `location_send_mode`) |
 | `room_reminder_days_1`, `room_reminder_days_2`, `room_reminder_days_3` | `Integer` | Giorni prima dell'evento per i reminder camera |
+| `early_arrival_days`, `late_departure_days` | `Integer` default `2` | Early e late arrival: giorni prima dell'inizio in cui si può arrivare alla struttura e giorni dopo la fine in cui si può ripartire (`get_room_date_bounds`, migrazione `a7d2e9c4b1f6`) |
 | `transfer_requires_staff`, `cancellation_requires_staff`, `date_change_requires_staff`, `type_change_requires_staff` | `Boolean` | Se l'operazione richiede approvazione staff |
 | `transfer_enabled_for_users`, `cancellation_enabled_for_users`, `date_change_enabled_for_users`, `type_change_enabled_for_users` | `Boolean` | Se `False`, l'operazione self-service è disattivata per gli utenti (lo staff può comunque gestirla dagli strumenti admin) |
 | `created_at`, `updated_at` | `DateTime` | |
@@ -931,6 +1007,7 @@ Camera gestita per un evento in modalità `internal`. Sostituisce `order_rooms` 
 | `hide_from_list` | `Boolean` | |
 | `hide_dates` | `Boolean` | |
 | `self_service_locked` | `Boolean` | Blocca temporaneamente le operazioni self-service sulla camera |
+| `owner_note` | `Text` nullable | Nota privata del proprietario (v1.83.0, max 2000 caratteri): visibile solo a proprietario e occupanti attivi; azzerata al trasferimento di proprietà e dall'anonimizzazione GDPR del proprietario |
 | `reminder_count` | `Integer` | |
 | `status` | `String(10)` | `active` di default |
 | `purchase_order_id` | FK → `orders.id` unique nullable | Ordine che ha originato la camera |
@@ -1035,9 +1112,10 @@ Richiesta di cambio tipologia (posti letto) di una camera gestita, con eventuale
 | `staff_decision_reason` | `Text` nullable | |
 | `refund_confirmed_at`, `refund_confirmed_by_user_id`, `refund_note` | | Solo storico pre-cutover, vedi sopra |
 | `created_at`, `decided_at` | `DateTime` | |
+| `hold_counter_key` | `String(64)` nullable | Righe contatore incrementate dalla riserva in corso del conguaglio (v1.135.0, migrazione `e8b2d4f6a1c3`): `room:<id>` (contatore per tipo) più `;pool:<id>` se incrementato anche il pool, `none` se la riserva non tocca contatori (stesso pool). Scritta alla presa, azzerata al rilascio e al pagamento; NULL senza riserva registrata (calcolo dallo stato corrente) |
 
 ### `room_payments`
-Ledger delle movimentazioni di "partita di giro" per le camere in modalità `internal`. Base per la marcatura "girato alla struttura" e per il report RUNTS.
+Ledger delle movimentazioni di "partita di giro" per le camere in modalità `internal`, con segno: la somma delle righe di una camera è quanto si deve all'hotel. Base per i bonifici alla struttura (`room_hotel_transfers`, v1.146.0) e per il report RUNTS. Dettagli in `README-STANZE.md`.
 
 | Colonna | Tipo | Note |
 |---------|------|------|
@@ -1046,22 +1124,40 @@ Ledger delle movimentazioni di "partita di giro" per le camere in modalità `int
 | `order_id` | FK → `orders.id` | |
 | `location_id` | FK → `locations.id` | |
 | `amount` | `Float` | |
-| `kind` | `String(20)` | Vedi codice |
+| `kind` | `String(20)` | `purchase`, `date_change`, `type_change`, `cancellation` (`ROOM_PAYMENT_KINDS`) |
 | `status` | `String(20)` | `da_girare` di default |
 | `girato_at` | `DateTime` nullable | |
 | `girato_reference` | `String(128)` nullable | |
 | `girato_by_user_id` | FK → `users.id` nullable | |
+| `hotel_transfer_id` | FK → `room_hotel_transfers.id` nullable, indice | Bonifico che ha girato la riga; NULL finché è `da_girare` (v1.146.0, migrazione `e8a4c1f6b2d7`) |
 | `created_at` | `DateTime` | |
+
+### `room_hotel_transfers`
+Bonifici fatti dall'associazione alla struttura per le camere di un evento (v1.146.0, migrazione `e8a4c1f6b2d7`). "Annulla girato" dell'intero bonifico valorizza `cancelled_at`: la riga resta per lo storico e le righe `room_payments` tornano `da_girare`.
+
+| Colonna | Tipo | Note |
+|---------|------|------|
+| `id` | PK | |
+| `event_id` | FK → `events.id`, indice | |
+| `location_id` | FK → `locations.id` | Una struttura per bonifico |
+| `transferred_on` | `Date` | Data del bonifico |
+| `reference` | `String(128)` | Riferimento (CRO) |
+| `amount` | `Float` | Somma dei saldi delle camere; ricalcolato quando si annulla il girato di una sola camera |
+| `original_amount` | `Float` nullable | Importo registrato con il bonifico, non cambia più (v1.147.2, migrazione `f3c9a1d5e7b2`, ricostruito dal log `hotel_transfer_create`) |
+| `created_by_user_id` | FK → `users.id` nullable | |
+| `created_at` | `DateTime` | |
+| `cancelled_at` | `DateTime` nullable | |
+| `cancelled_by_user_id` | FK → `users.id` nullable | |
 
 ---
 
 ## Tabelle rimborsi e credito
 
 ### `refund_records` (RIMOSSA)
-Era il vecchio registro dei rimborsi fisici eseguiti dallo staff, usato **prima** del passaggio al registro credito a saldo unico (`credit_ledger_entries`). Il modello ORM `RefundRecord` **non esiste più**: è stato rimosso nel deploy "fee differita" del 09/08/2026 (migrazione `eb648ecf12df_auto_update_2026_08_09_16_40.py`, `drop_table('refund_records')`). Il report rimborsi in `admin/finance.py` non unisce più righe di questa tabella: legge solo `CreditLedgerEntry.query.filter_by(entry_type='cash_refund')`. In sviluppo lo storico pre-cutover era solo dati di prova (spec 2026-08-09), quindi non si è persa continuità reale. Questa sezione resta solo come nota storica, per capire i riferimenti residui nei commenti del codice - non fare più affidamento su questa tabella.
+Era il vecchio registro dei rimborsi fisici eseguiti dallo staff, usato prima del passaggio al registro credito a saldo unico (`credit_ledger_entries`). Il modello ORM `RefundRecord` **non esiste più**: è stato rimosso nel deploy "fee differita" del 09/08/2026 (migrazione `eb648ecf12df_auto_update_2026_08_09_16_40.py`, `drop_table('refund_records')`). Il report rimborsi in `admin/finance.py` non unisce più righe di questa tabella: legge solo `CreditLedgerEntry.query.filter_by(entry_type='cash_refund')`. In sviluppo lo storico pre-cutover era solo dati di prova (spec 2026-08-09), quindi non si è persa continuità reale. La sezione resta come nota storica, per capire i riferimenti residui nei commenti del codice: non fare più affidamento su questa tabella.
 
 ### `credit_ledger_entries`
-Registro **append-only** del credito residuo di un utente: ogni evento che accredita o addebita credito è una riga (mai modificare/cancellare righe esistenti, ogni storno è una nuova riga di segno opposto). Il credito disponibile di un utente è la somma di `amount` per quell'utente.
+Registro append-only del credito residuo di un utente: ogni evento che accredita o addebita credito è una riga (mai modificare/cancellare righe esistenti, ogni storno è una nuova riga di segno opposto). Il credito disponibile di un utente è la somma di `amount` per quell'utente.
 
 | Colonna | Tipo | Note |
 |---------|------|------|
@@ -1083,7 +1179,7 @@ Registro **append-only** del credito residuo di un utente: ogni evento che accre
 *(indice su `user_id` + `created_at`)*
 
 ### `refund_locks`
-Stato dedicato - separato dal ledger - per proteggere il credito residuo di un utente mentre lo staff prepara/esegue un rimborso reale. Non è una entry del `credit_ledger_entries`: quel registro resta la sola fonte di verità per quanto è dovuto, questo modello risponde solo a "è in corso un blocco per questo utente, e chi lo detiene?".
+Stato dedicato, separato dal ledger, che protegge il credito residuo di un utente mentre lo staff prepara/esegue un rimborso reale. Non è una entry del `credit_ledger_entries`: quel registro resta la sola fonte di verità per quanto è dovuto, questo modello risponde solo a "è in corso un blocco per questo utente, e chi lo detiene?".
 
 | Colonna | Tipo | Note |
 |---------|------|------|
@@ -1393,7 +1489,7 @@ Una riga per ogni voce ufficiale del Modello D (sezioni A-E, lato entrata/uscita
 *(unique su `section`+`side`+`number`)*
 
 ### `runts_category_mappings`
-Regola generale: per ciascun `OrderItem.item_type`, quale voce Modello D (o NULL se escluso dal rendiconto, es. `room` - partita di giro). Solo lato entrata: le uscite non hanno una mappatura generale, la categoria si sceglie per riga direttamente su `runts_expenses`.
+Regola generale: per ciascun `OrderItem.item_type`, quale voce Modello D (o NULL se escluso dal rendiconto, es. `room`, partita di giro). Solo lato entrata: le uscite non hanno una mappatura generale, la categoria si sceglie per riga direttamente su `runts_expenses`.
 
 | Colonna | Tipo | Note |
 |---------|------|------|
@@ -1445,7 +1541,7 @@ Un anno di rendicontazione. Quando `status='closed'`, i totali entrate/uscite re
 | `closed_by_user_id` | FK → `users.id` nullable | |
 
 ### `runts_fiscal_year_supplements`
-Dati supplementari di un anno fiscale che il sistema non traccia tramite `Order`/`runts_expenses` (saldi patrimoniali, imposte, investimenti, costi/proventi figurativi) - inseriti a mano dal tesoriere, usati solo per compilare l'export Modello D. Tutti i campi nullable: una cella non compilata resta vuota nell'export, mai zero.
+Dati supplementari di un anno fiscale che il sistema non traccia tramite `Order`/`runts_expenses` (saldi patrimoniali, imposte, investimenti, costi/proventi figurativi): li inserisce a mano il tesoriere e servono solo a compilare l'export Modello D. Tutti i campi nullable: una cella non compilata resta vuota nell'export, mai zero.
 
 | Colonna | Tipo | Note |
 |---------|------|------|
@@ -1458,6 +1554,110 @@ Dati supplementari di un anno fiscale che il sistema non traccia tramite `Order`
 | `investment_ig`, `investment_diverse`, `investment_financial`, `investment_loan_repayment` | `Float` nullable | |
 | `divestment_ig`, `divestment_diverse`, `divestment_financial` | `Float` nullable | |
 | `financing_received` | `Float` nullable | |
+
+---
+
+## Tabelle Infopoint TV (Foto Live, transizioni, abbinamento)
+
+Gestite da `app/models/infopoint.py`. Qui solo le tabelle e colonne aggiunte nella v1.128.0 e nella v1.129.0; le altre tabelle dell'infopoint (`infopoint_screens`, `infopoint_flows`, `infopoint_flow_items`, `infopoint_displays`, `infopoint_alerts`, …) sono descritte in `README-INFOPOINT.md`.
+
+### `infopoint_flows` (colonna aggiunta)
+
+| Colonna | Tipo | Note |
+|---------|------|------|
+| `transition_json` | `Text` nullable | Transizione predefinita tra le schermate del flusso (JSON `effect`, `direction`, `duration`, `easing`); vuota = dissolvenza 0,8 s morbida. Migrazione `a3d7e1f9c4b2` |
+
+### `infopoint_live_photos`
+Foto Live inviate dal bot Telegram, con la prova dell'invio e la moderazione. Indice `ix_infopoint_live_photos_event_status_created` (`event_id`, `status`, `created_at`). Migrazione `b4e8f2a6d1c3`.
+
+| Colonna | Tipo | Note |
+|---------|------|------|
+| `id` | PK | |
+| `event_id` | FK → `events.id`, `ON DELETE CASCADE` | |
+| `user_id` | FK → `users.id` nullable, `ON DELETE SET NULL` | Mittente |
+| `source` | `String(10)` | `staff` / `public` |
+| `file_public` | `String(255)` nullable | Percorso relativo a `static/` della copia ricodificata (in `static/` solo mentre è in onda, altrimenti nello staging privato) |
+| `file_original` | `String(255)` nullable | Percorso relativo a `private_storage/` dell'originale |
+| `caption` | `Text` nullable | Didascalia (max 1024) |
+| `display_name` | `String(150)` nullable | Nome mostrato al momento dell'invio (prova, non si ricalcola) |
+| `created_at` | `DateTime` | |
+| `telegram_chat_id` | `String(50)` nullable | Prova dell'invio |
+| `telegram_message_id` | `BigInteger` nullable | Prova dell'invio |
+| `telegram_media_group_id` | `String(64)` nullable | Album |
+| `status` | `String(10)` | `pending` / `published` / `rejected` |
+| `moderated_by_id` | FK → `users.id` nullable, `ON DELETE SET NULL` | |
+| `moderated_at` | `DateTime` nullable | |
+| `moderated_via` | `String(10)` nullable | `auto` / `web` / `telegram`; `gdpr` solo sulle righe nascoste prima di `gdpr_hidden_at` |
+| `gdpr_hidden_at` | `DateTime` nullable | Foto nascosta dall'anonimizzazione GDPR (fuori da TV, galleria, rotte e moderazione); stato e moderazione restano quelli originali. Migrazione `d8b3f6a2c9e5` |
+
+### `infopoint_live_settings`
+Interruttori Live per evento (una riga per evento; senza riga valgono i predefiniti).
+
+| Colonna | Tipo | Note |
+|---------|------|------|
+| `id` | PK | |
+| `event_id` | FK → `events.id` unique, `ON DELETE CASCADE` | |
+| `staff_enabled` | `Boolean` | Invio staff attivo (predefinito sì) |
+| `public_enabled` | `Boolean` | Invio pubblico attivo (predefinito no) |
+| `staff_moderated` | `Boolean` | Foto dello staff moderate (predefinito no) |
+| `public_moderated` | `Boolean` | Foto del pubblico moderate (predefinito sì) |
+
+### `infopoint_live_acceptances`
+Accettazione del regolamento Live (una per utente ed evento, `uq_infopoint_live_acceptance`).
+
+| Colonna | Tipo | Note |
+|---------|------|------|
+| `id` | PK | |
+| `user_id` | FK → `users.id`, `ON DELETE CASCADE` | |
+| `event_id` | FK → `events.id`, `ON DELETE CASCADE`, indicizzata | |
+| `accepted_at` | `DateTime` | |
+
+### `infopoint_live_mod_messages`
+Messaggi Telegram con cui una foto in attesa è stata mandata ai moderatori, per riscriverne l'esito. Migrazione `c5f1a9d3e7b4`.
+
+| Colonna | Tipo | Note |
+|---------|------|------|
+| `id` | PK | |
+| `photo_id` | FK → `infopoint_live_photos.id`, `ON DELETE CASCADE`, indicizzata | |
+| `user_id` | FK → `users.id` nullable, `ON DELETE SET NULL` | Moderatore destinatario |
+| `chat_id` | `String(50)` | |
+| `message_id` | `BigInteger` | |
+| `created_at` | `DateTime` | |
+
+Le righe si cancellano con la foto e dopo un'anonimizzazione GDPR (messaggi resi neutri).
+
+### `infopoint_devices`
+Dispositivi (browser) abbinati a una TV: solo loro ricevono contenuto, stato e scansione. Più dispositivi attivi per TV. Migrazione `f157b3dc8c67` (v1.129.0).
+
+| Colonna | Tipo | Note |
+|---------|------|------|
+| `id` | PK | |
+| `display_id` | FK → `infopoint_displays.id`, `ON DELETE CASCADE`, indicizzata | |
+| `token_hash` | `String(64)` unique | SHA-256 del token del dispositivo (`secrets.token_urlsafe(32)`, inviato dalla TV nell'header `X-Infopoint-Device`); il token in chiaro non è mai salvato |
+| `label` | `String(120)` | Etichetta modificabile dall'admin; predefinita `Dispositivo <n>` (salvata in italiano, n = dispositivi della TV + 1, revocati inclusi) |
+| `paired_at` | `DateTime` | |
+| `paired_by_user_id` | FK → `users.id` nullable, `ON DELETE SET NULL` | Chi ha inserito il codice |
+| `last_seen_at` | `DateTime` nullable | Ultimo `/state`, aggiornato al più ogni 30 s |
+| `last_ip` | `String(64)` nullable | |
+| `revoked_at` | `DateTime` nullable | Revocato: non autorizza più nulla; la riga resta come registro |
+| `revoked_by_user_id` | FK → `users.id` nullable, `ON DELETE SET NULL` | |
+
+### `infopoint_pairing_requests`
+Richieste di abbinamento aperte da una TV che mostra il codice. Scadono dopo 15 minuti, al più 20 aperte per TV (oltre si scartano le più vecchie); cancellate dal cron (Task 13, `purge_pairing`). Migrazione `f157b3dc8c67` (v1.129.0).
+
+| Colonna | Tipo | Note |
+|---------|------|------|
+| `id` | PK | |
+| `display_id` | FK → `infopoint_displays.id`, `ON DELETE CASCADE`, indicizzata | |
+| `code_secret` | `String(64)` | Segreto da cui si ricava il codice a 6 cifre di ogni finestra di 30 s (HMAC-SHA256 del numero di finestra) |
+| `poll_secret_hash` | `String(64)` unique | SHA-256 del segreto di polling (header `X-Infopoint-Pairing`) |
+| `created_at` | `DateTime` | |
+| `expires_at` | `DateTime` | `created_at` + 15 min |
+| `ip` | `String(64)` nullable | IP della TV, mostrato nelle richieste in attesa |
+| `user_agent` | `String(255)` nullable | Mostrato in forma breve ("Chrome 155 · Linux") |
+| `device_id` | FK → `infopoint_devices.id` nullable, `ON DELETE SET NULL`, indicizzata | Valorizzato all'approvazione |
+| `delivery_token` | `String(64)` nullable | Token in chiaro in attesa di ritiro dalla TV; azzerato alla prima chiamata autenticata del dispositivo, alla revoca o, a consegna scaduta, dalla prima chiamata `pair/start`/`pair/status`/approvazione (ultima istanza: cron Task 13) |
+| `delivery_expires_at` | `DateTime` nullable | Approvazione + 2 min: fino ad allora `/pair/status` riconsegna lo stesso token |
 
 ---
 
@@ -1496,7 +1696,7 @@ Pagine CMS gestite dall'admin (es. FAQ, info evento, ecc.).
 | `content` | `Text` |
 
 ### `page_seo_meta`
-Override editoriale (title/description/social/keywords) per pagina e lingua. Vedi **`README-SEO.md`** per l'elenco completo delle `page_key` supportate e il motore di risoluzione (`resolve_meta`).
+Override editoriale (title/description/social/keywords) per pagina e lingua. Vedi `README-SEO.md` per l'elenco completo delle `page_key` supportate e il motore di risoluzione (`resolve_meta`).
 
 | Colonna | Tipo | Note |
 |---------|------|------|
@@ -1518,18 +1718,18 @@ Gestite da `app/models/cms.py` e dal blueprint admin `hero_carousel.py`/`home_co
 
 | Tabella | Note |
 |---------|------|
-| `hero_carousels` | Un carosello (slug univoco), con intervallo/aspect-ratio/effetto transizione |
-| `hero_slides` | Slide di un carosello: immagine, focal point (`focal_x`/`focal_y`), link, ordine |
+| `hero_carousels` | Un carosello (slug univoco), con intervallo/aspect-ratio e transizione (`transition_effect`, `transition_direction`, `transition_duration_ms`, `transition_easing`: registro del motore unico, vedi `README-INFOPOINT.md` "Transizioni") |
+| `hero_slides` | Slide di un carosello: immagine, focal point (`focal_x`/`focal_y`), link, autore della foto (`author_name`, `author_url` facoltativo, simbolo `author_icon` camera/copyright), ordine |
 | `hero_slide_translations` | Titolo/testo/etichetta link/alt-text per lingua di una slide |
 | `home_content_blocks` | Blocco di contenuto homepage (`block_type`: `full`/`half`/`third`/`quarter`), stile bottone condiviso tra lingue |
 | `home_content_block_translations` | Testo/bottone tradotto di un blocco |
 | `home_content_rows` | Riga che raggruppa più `home_content_blocks` nel layout della homepage |
-| `home_content_columns` | Colonna di una riga, associata a un blocco |
+| `home_content_columns` | Colonna di una riga, associata a un blocco; `show_on_mobile` / `show_on_desktop` (default `True`): visibilità per dispositivo, soglia 768px (Ovunque / Solo desktop / Solo cellulare, `HomeContentColumn.device_visibility`, v1.84.0); le immagini del corpo si rimpiccioliscono con il box (`.wo-content-block-body img { max-width: 100%; height: auto }`, v1.84.1); `require_membership` / `require_ticket` (default `False`): box visibile solo ai soci con tessera valida oggi e/o a chi ha un biglietto pagato per un evento non concluso (`get_current_ticket_order`); entrambi = servono tutte e due, non loggati esclusi; i box nascosti a chi guarda non occupano spazio nella riga (`HomeContentRow.active_columns(user)`, v1.102.0) |
 | `home_content_column_translations` | Traduzione a livello di colonna (dove non condivisa col blocco) |
-| `home_sections` | Sezione della homepage (ordine di visualizzazione, attiva/disattiva) |
+| `home_sections` | Sezione della homepage (ordine di visualizzazione `display_order`, `is_active` per le sezioni predefinite; kind `welcome_hero` = riquadro Benvenuto, v1.84.0) |
 
 ### `page_seo_settings`
-Impostazioni SEO a livello di PAGINA, non di lingua - `noindex` e `canonical_override` non sono concetti divisibili per lingua sulla stessa pagina.
+Impostazioni SEO a livello di pagina e non di lingua: `noindex` e `canonical_override` non si possono dividere per lingua sulla stessa pagina.
 
 | Colonna | Tipo | Note |
 |---------|------|------|
@@ -1543,22 +1743,22 @@ Impostazioni SEO a livello di PAGINA, non di lingua - `noindex` e `canonical_ove
 
 ## Note architetturali
 
-**Traduzioni:** ogni oggetto rivolto agli utenti - eventi, biglietti, gadget, opzioni, camere, pagine, ruoli di partecipazione, staff evento, programma evento, FAQ - ha una tabella `entità_translations` (o `entità_translation`, dipende dal modulo) accanto a quella principale. A runtime la lingua si sceglie dal contesto di sessione, con fallback `it` → prima disponibile.
+**Traduzioni:** ogni oggetto rivolto agli utenti (eventi, biglietti, gadget, opzioni, camere, pagine, ruoli di partecipazione, staff evento, programma evento, FAQ) ha una tabella `entità_translations` (o `entità_translation`, dipende dal modulo) accanto a quella principale. A runtime la lingua si sceglie dal contesto di sessione, con fallback `it` → prima disponibile.
 
-**Versioning profili:** `user_profiles` non ha una riga per utente ma una catena storica di versioni; solo quella con `is_latest=True` è la corrente. Usare sempre `User.get_profile()`, o filtrare esplicitamente per `is_latest=True` - un `UserProfile.query.filter_by(user_id=x).first()` diretto può restituire una versione vecchia.
+**Versioning profili:** `user_profiles` non ha una riga per utente ma una catena storica di versioni; solo quella con `is_latest=True` è la corrente. Usare sempre `User.get_profile()`, o filtrare esplicitamente per `is_latest=True`: un `UserProfile.query.filter_by(user_id=x).first()` diretto può restituire una versione vecchia.
 
 **Snapshot su ricevute e ordini:** `receipts.issuer_data`, `receipts.items_snapshot`, `order_items.description`, `order_rooms.room_name_snapshot`, `order_items.unit_price`, `orders.gateway_fee_amount`/`gateway_fee_fixed_amount` e `event_rooms.room_type_name_snapshot` sono tutti dati congelati al momento della transazione: non vanno mai ricalcolati dalle tabelle correnti, altrimenti si riscrive la storia fiscale.
 
 **Self-join ordini:** `orders.linked_order_id` collega l'ordine di quota associativa (figlio) all'ordine evento (padre) quando i due sono acquistati insieme nello stesso checkout, flusso `MEMBERSHIP_PAYMENT_FLOW=sequential`. `orders.cascade_parent_id` è un altro self-join ma con un significato diverso: registra un'auto-cancellazione a cascata cross-albero (es. una camera indipendente cancellata insieme a un biglietto), anche quando i due ordini non hanno mai condiviso un `order_path`. Cron e flussi admin gestiscono entrambi la cancellazione padre → cascata figli.
 
-**Doppio catalogo gadget:** un sistema legacy per-evento (`event_gadgets`/`event_gadget_variants`/`event_gadgets_translations`) convive con un catalogo globale slegato dagli eventi (`gadgets`/`gadget_variants`/`gadget_translations`, collegato a eventi/biglietti tramite `event_shop_gadgets`/`ticket_included_gadgets`). Le funzionalità più recenti - RUNTS, distribuzione al check-in via `order_gadget_distributions` - sono costruite solo sul catalogo globale.
+**Catalogo gadget unico:** esiste solo il catalogo globale slegato dagli eventi (`gadgets`/`gadget_variants`/`gadget_translations`, collegato a eventi/biglietti tramite `event_shop_gadgets`/`ticket_included_gadgets`). Il vecchio sistema per-evento (`event_gadgets`/`event_gadget_variants`/`event_gadgets_translations`) è stato rimosso (migrazione `b3d8f1a6c5e2`).
 
-**Pattern rimborsi/credito residuo:** `credit_ledger_entries` resta l'unico ledger append-only da cui si ricava quanto credito ha davvero un utente (somma di `amount`) - niente righe modificate o cancellate, solo storni di segno opposto quando serve annullare qualcosa. `refund_locks` è invece uno stato a parte, transitorio: blocca temporaneamente il credito di un utente mentre lo staff prepara o esegue un rimborso reale, così lo stesso credito non finisce consumato due volte durante l'operazione. `refund_records`, il vecchio modello rimosso il 2026-08-09, non esiste più: il report rimborsi legge solo `CreditLedgerEntry(entry_type='cash_refund')`, senza unire nulla a uno storico esterno. Dal 2026-08-09 (spec "fee differita") ogni entry di origine (`order_cancelled`/`room_reduction`) porta anche `gross_remaining` e `fee_pct_pending`: `_draw_from_wallet` (`app/services/credit_service.py`) attinge da queste origini - partendo dalle più economiche per `fee_pct_pending` - per calcolare quanta fee di incasso (IN) va davvero sottratta a ogni consumo o rimborso, non più una semplice stima in nota. Quando un ordine figlio è pagato nello stesso movimento gateway del padre (`gateway_fee_fixed_amount=0.0` di proposito), `_draw_from_wallet` risale al padre via `linked_order_id` per recuperare la vera quota fissa, e marca `gateway_fee_fixed_charged_at` **sul padre** in modo che non venga reclamata due volte da un fratello rimborsato più avanti. Flusso completo lato staff in `README-RIMBORSI.md`.
+**Pattern rimborsi/credito residuo:** `credit_ledger_entries` resta l'unico ledger append-only da cui si ricava quanto credito ha davvero un utente (somma di `amount`): niente righe modificate o cancellate, solo storni di segno opposto quando serve annullare qualcosa. `refund_locks` è invece uno stato a parte, transitorio: blocca temporaneamente il credito di un utente mentre lo staff prepara o esegue un rimborso reale, così lo stesso credito non finisce consumato due volte durante l'operazione. `refund_records`, il vecchio modello rimosso il 2026-08-09, non esiste più: il report rimborsi legge solo `CreditLedgerEntry(entry_type='cash_refund')`, senza unire nulla a uno storico esterno. Dal 2026-08-09 (spec "fee differita") ogni entry di origine (`order_cancelled`/`room_reduction`) porta anche `gross_remaining` e `fee_pct_pending`: `_draw_from_wallet` (`app/services/credit_service.py`) attinge da queste origini, partendo dalle più economiche per `fee_pct_pending`, per calcolare quanta fee di incasso (IN) va davvero sottratta a ogni consumo o rimborso, non più una semplice stima in nota. Quando un ordine figlio è pagato nello stesso movimento gateway del padre (`gateway_fee_fixed_amount=0.0` di proposito), `_draw_from_wallet` risale al padre via `linked_order_id` per recuperare la vera quota fissa, e marca `gateway_fee_fixed_charged_at` sul padre in modo che non venga reclamata due volte da un fratello rimborsato più avanti. Flusso completo lato staff in `README-RIMBORSI.md`.
 
-**Fee gateway IN/OUT asimmetriche per gateway, non simmetriche per default:** le 18 `AppSetting` `FEE_{STRIPE,PAYPAL,WIRE}_{IN,OUT}_{PERCENT,FIXED,ENABLED}` non costano uguale sui tre gateway, ed è una realtà di business che il codice da solo non rivela. Stripe e PayPal trattengono la propria commissione sui soldi che l'associazione riceve (costo IN reale, sempre presente), ma **non hanno un costo OUT reale per l'associazione** quando si invia un rimborso - è il destinatario ad assorbirlo - quindi `FEE_STRIPE_OUT_ENABLED`/`FEE_PAYPAL_OUT_ENABLED` vanno tenuti `False` nella normalità. Il bonifico funziona al contrario: nessun costo per ricevere (`FEE_WIRE_IN_*` a 0), ma un costo bancario vero per inviarne uno (`FEE_WIRE_OUT_ENABLED=True`, con percentuale e fisso configurati). Se uno di questi flag diverge dagli altri o dal default del seed (`init-setup.py`, che li porta tutti a `'true'` solo per uniformità di codice), non è detto sia un errore da correggere: verificare prima se è una scelta di business voluta.
+**Fee gateway IN/OUT asimmetriche per gateway:** le 18 `AppSetting` `FEE_{STRIPE,PAYPAL,WIRE}_{IN,OUT}_{PERCENT,FIXED,ENABLED}` non costano uguale sui tre gateway, e la ragione è di business: dal codice non si vede. Stripe e PayPal trattengono la propria commissione sui soldi che l'associazione riceve (costo IN reale, sempre presente), ma non hanno un costo OUT reale per l'associazione quando si invia un rimborso (lo assorbe il destinatario), quindi `FEE_STRIPE_OUT_ENABLED`/`FEE_PAYPAL_OUT_ENABLED` vanno tenuti `False` nella normalità. Il bonifico funziona al contrario: nessun costo per ricevere (`FEE_WIRE_IN_*` a 0), ma un costo bancario vero per inviarne uno (`FEE_WIRE_OUT_ENABLED=True`, con percentuale e fisso configurati). Se uno di questi flag diverge dagli altri o dal default del seed (`init-setup.py`, che li porta tutti a `'true'` solo per uniformità di codice), non è detto sia un errore da correggere: verificare prima se è una scelta di business voluta.
 
-**Pattern gestione camere avanzata (`EventRoom`):** con `booking_mode='internal'` e il modulo avanzato attivo, `event_rooms` prende il posto di `order_rooms` come entità "viva" della camera: sopravvive al singolo ordine che l'ha generata e regge occupanti multipli (`event_room_occupants`), inviti/richieste (`room_invitations`), cambio proprietà (`room_ownership_transfers`) e modifiche post-vendita con conguaglio economico (`room_date_change_requests`, `room_type_change_requests` - entrambe possono generare credito residuo su una riduzione). `order_rooms` non cambia e resta in uso per i booking mode `external_email`/`external_link`.
+**Pattern gestione camere avanzata (`EventRoom`):** con `booking_mode='internal'` e il modulo avanzato attivo, `event_rooms` prende il posto di `order_rooms` come entità "viva" della camera: sopravvive al singolo ordine che l'ha generata e regge occupanti multipli (`event_room_occupants`), inviti/richieste (`room_invitations`), cambio proprietà (`room_ownership_transfers`) e modifiche post-vendita con conguaglio economico (`room_date_change_requests`, `room_type_change_requests`; entrambe possono generare credito residuo su una riduzione). `order_rooms` non cambia e resta in uso per i booking mode `external_email`/`external_link`.
 
-**Pattern RUNTS come snapshot fiscale annuale:** `runts_fiscal_years` fa da contenitore per l'anno di rendicontazione. Finché resta `open`, i totali si calcolano a runtime dagli `order_items` classificati (via `runts_category_mappings`, con le eccezioni di `runts_income_overrides`) più le `runts_expenses` inserite a mano. Alla chiusura (`status='closed'`) i totali si congelano in `frozen_income_snapshot` e da lì non seguono più eventuali correzioni successive a classificazione o ordini - lo stesso principio già visto per le ricevute fiscali.
+**Pattern RUNTS come snapshot fiscale annuale:** `runts_fiscal_years` fa da contenitore per l'anno di rendicontazione. Finché resta `open`, i totali si calcolano a runtime dagli `order_items` classificati (via `runts_category_mappings`, con le eccezioni di `runts_income_overrides`) più le `runts_expenses` inserite a mano. Alla chiusura (`status='closed'`) i totali si congelano in `frozen_income_snapshot` e da lì non seguono più eventuali correzioni successive a classificazione o ordini, con lo stesso principio delle ricevute fiscali.
 
-**Riferimenti polimorfici (non-FK):** diverse tabelle usano una coppia `*_type`/`*_id` al posto di una FK diretta, per puntare a entità di tipo variabile: `credit_ledger_entries.related_request_type`/`related_request_id`, `notifications.related_request_type`/`related_request_id`, `system_logs.target_type`/`target_id` (e, storicamente, `refund_records.source_type`/`source_id`, prima che la tabella sparisse il 2026-08-09 - vedi sopra). Su questi campi non c'è alcun vincolo referenziale a livello DB: l'integrità è garantita solo lato applicazione.
+**Riferimenti polimorfici (non-FK):** diverse tabelle usano una coppia `*_type`/`*_id` al posto di una FK diretta, per puntare a entità di tipo variabile: `credit_ledger_entries.related_request_type`/`related_request_id`, `notifications.related_request_type`/`related_request_id`, `system_logs.target_type`/`target_id` (e, storicamente, `refund_records.source_type`/`source_id`, prima che la tabella sparisse il 2026-08-09, vedi sopra). Su questi campi non c'è alcun vincolo referenziale a livello DB: l'integrità è garantita solo lato applicazione.
